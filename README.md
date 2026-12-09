@@ -118,8 +118,8 @@ run instead of a stable one.
 memory. Set `socksUsername`/`socksPassword` on a `mode: socks` entry for a stable, static pair instead
 (e.g. for scripted use).
 
-**Network exposure**: the proxy only listens on `127.0.0.1` and `[::1]` inside its pod. `kubectl port-forward`
-connects from inside the pod, so it works as before, but other pods in the cluster can't reach the proxy.
+**Network exposure**: the proxy only listens on `127.0.0.1` inside its pod. `kubectl port-forward` connects
+from inside the pod, so it works as before, but other pods in the cluster can't reach the proxy.
 
 **Keep-alive (`socksKeepAlive`)**: tunnellen deletes its SOCKS pods when it shuts down normally, but it can't when
 the computer goes to sleep, loses its network, or the process is killed. With `socksKeepAlive` set, each pod also
