@@ -96,11 +96,12 @@ import java.util.concurrent.locks.ReentrantLock;
  * to avoid leaking them into normal log output.
  *
  * <h3>Network exposure</h3>
- * The proxy listens only on {@code 127.0.0.1} and {@code [::1]} inside the
- * pod (two proxy containers, one per address family, since the image binds a
- * single address). {@code kubectl port-forward} connects from inside the
- * pod's network namespace, so it still works, while other pods in the
- * cluster can't reach the proxy at all.
+ * The proxy listens only on {@code 127.0.0.1} inside the pod. {@code kubectl
+ * port-forward} connects to {@code localhost} from inside the pod's network
+ * namespace (IPv4 first), so it still works, while other pods in the cluster
+ * can't reach the proxy at all. There is deliberately no {@code [::1]}
+ * listener: GKE pods have no IPv6 loopback address, so binding it fails and
+ * the pod never becomes Ready.
  *
  * <h3>Keep-alive watchdog ({@code socksKeepAlive})</h3>
  * When a keep-alive is configured, the pod also runs a small busybox
@@ -295,8 +296,7 @@ public class ClusterSocksTunnel {
             yaml.append("  shareProcessNamespace: true\n");
         }
         yaml.append("  containers:\n");
-        yaml.append(proxyContainerYaml("socks", "127.0.0.1", true));
-        yaml.append(proxyContainerYaml("socks6", "[::1]", false));
+        yaml.append(proxyContainerYaml());
         keepAlive.ifPresent(d -> {
             var seconds = Math.max(1, (d.toMillis() + 999) / 1000);
             yaml.append("""
@@ -314,29 +314,20 @@ public class ClusterSocksTunnel {
         return yaml.toString();
     }
 
-    /**
-     * @param declarePort whether to list port 1080 under {@code ports}. Only
-     *                    one container declares it, since Kubernetes warns
-     *                    about the same port declared twice in a pod (the
-     *                    declaration is informational; port-forward doesn't
-     *                    need it).
-     */
-    private String proxyContainerYaml(String name, String listenIp, boolean declarePort) {
-        var ports = declarePort ? """
+    private String proxyContainerYaml() {
+        return """
+                  - name: socks
+                    image: %s
                     ports:
                     - containerPort: 1080
-                """ : "";
-        return """
-                  - name: %s
-                    image: %s
-                %s    env:
+                    env:
                     - name: PROXY_USER
                       value: "%s"
                     - name: PROXY_PASSWORD
                       value: "%s"
                     - name: PROXY_LISTEN_IP
-                      value: "%s"
-                """.formatted(name, IMAGE, ports, username, password, listenIp);
+                      value: "127.0.0.1"
+                """.formatted(IMAGE, username, password);
     }
 
     public void start() {

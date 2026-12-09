@@ -74,17 +74,16 @@ class ClusterSocksTunnelTest {
     }
 
     @Test
-    void manifestProxiesListenOnlyOnLoopback() {
+    void manifestProxyListensOnlyOnIpv4Loopback() {
         var pod = parse(tunnel().manifestYaml());
         var proxies = containers(pod);
 
-        assertEquals(List.of("socks", "socks6"), proxies.stream().map(c -> c.get("name")).toList());
-        assertEquals("127.0.0.1", env(proxies.get(0), "PROXY_LISTEN_IP"));
-        assertEquals("[::1]", env(proxies.get(1), "PROXY_LISTEN_IP"));
-        for (var proxy : proxies) {
-            assertEquals("user1", env(proxy, "PROXY_USER"));
-            assertEquals("pass1", env(proxy, "PROXY_PASSWORD"));
-        }
+        // Only one proxy: GKE pods have no IPv6 loopback, so a [::1] listener
+        // fails to bind and keeps the pod from ever becoming Ready.
+        assertEquals(List.of("socks"), proxies.stream().map(c -> c.get("name")).toList());
+        assertEquals("127.0.0.1", env(proxies.getFirst(), "PROXY_LISTEN_IP"));
+        assertEquals("user1", env(proxies.getFirst(), "PROXY_USER"));
+        assertEquals("pass1", env(proxies.getFirst(), "PROXY_PASSWORD"));
     }
 
     @Test
