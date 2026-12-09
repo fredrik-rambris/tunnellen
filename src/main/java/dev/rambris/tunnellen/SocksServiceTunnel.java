@@ -116,7 +116,12 @@ public class SocksServiceTunnel implements TunnelRunner {
 
     private void handleConnection(Socket client) {
         Socket remote = null;
+        clusterTunnel.connectionOpened();
         try {
+            if (!clusterTunnel.ensureStarted()) {
+                log.warn("Cluster SOCKS tunnel {} is not available, dropping connection", clusterTunnel.getContext());
+                return;
+            }
             var proxy = new Proxy(Proxy.Type.SOCKS, new InetSocketAddress(InetAddress.getLoopbackAddress(), clusterTunnel.getLocalPort()));
             remote = new Socket(proxy);
             String remoteHost = bareTarget() + "." + namespace + ".svc.cluster.local";
@@ -138,6 +143,7 @@ public class SocksServiceTunnel implements TunnelRunner {
             if (remote != null) {
                 closeQuietly(remote);
             }
+            clusterTunnel.connectionClosed();
         }
     }
 

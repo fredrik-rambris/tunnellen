@@ -64,6 +64,9 @@ public class Web {
      */
     private final Function<String, TunnelRunner> tunnelRunnerLookup;
 
+    /** Supplies the contexts whose cluster tunnel is shut down for idleness (shown as "idle", not "down"). */
+    private final Supplier<Set<String>> idleClusterContexts;
+
     public Web(Configuration config) throws IOException, InterruptedException {
         this(config, Map::of, Map::of, id -> null);
     }
@@ -90,7 +93,18 @@ public class Web {
     public Web(Configuration config, Supplier<Map<String, Boolean>> clusterTunnelStatus,
                Supplier<Map<String, Integer>> clusterConnectionCounts, Function<String, TunnelRunner> tunnelRunnerLookup)
             throws IOException, InterruptedException {
+        this(config, clusterTunnelStatus, clusterConnectionCounts, tunnelRunnerLookup, Set::of);
+    }
+
+    /**
+     * @param idleClusterContexts see {@link #idleClusterContexts}; pass {@code Set::of} if not wired up.
+     */
+    public Web(Configuration config, Supplier<Map<String, Boolean>> clusterTunnelStatus,
+               Supplier<Map<String, Integer>> clusterConnectionCounts, Function<String, TunnelRunner> tunnelRunnerLookup,
+               Supplier<Set<String>> idleClusterContexts)
+            throws IOException, InterruptedException {
         this.config = config;
+        this.idleClusterContexts = idleClusterContexts != null ? idleClusterContexts : Set::of;
         this.clusterTunnelStatus = clusterTunnelStatus != null ? clusterTunnelStatus : Map::of;
         this.clusterConnectionCounts = clusterConnectionCounts != null ? clusterConnectionCounts : Map::of;
         this.tunnelRunnerLookup = tunnelRunnerLookup != null ? tunnelRunnerLookup : id -> null;
@@ -783,9 +797,11 @@ public class Web {
 
         var clusterStatus = safeClusterTunnelStatus();
         var connectionCounts = safeClusterConnectionCounts();
+        var idleContexts = safeIdleClusterContexts();
         var clusterBadges = clusterStatus.keySet().stream()
                 .sorted()
                 .map(ctx -> Map.<String, Object>of("context", ctx, "alive", clusterStatus.get(ctx),
+                        "idle", idleContexts.contains(ctx),
                         "connections", connectionCounts.getOrDefault(ctx, 0)))
                 .toList();
 
@@ -848,6 +864,16 @@ public class Web {
         } catch (Exception e) {
             log.warn("Failed to obtain cluster connection counts: {}", e.getMessage());
             return Map.of();
+        }
+    }
+
+    private Set<String> safeIdleClusterContexts() {
+        try {
+            var idle = idleClusterContexts.get();
+            return idle != null ? idle : Set.of();
+        } catch (Exception e) {
+            log.warn("Failed to obtain idle cluster contexts: {}", e.getMessage());
+            return Set.of();
         }
     }
 

@@ -7,6 +7,8 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class MainTest {
@@ -54,5 +56,19 @@ class MainTest {
         } else {
             System.clearProperty("user.name");
         }
+    }
+
+    private static Configuration configWithSocksKeepAlive(Duration keepAliveInterval, Optional<Duration> socksKeepAlive) {
+        return new Configuration(List.of(), List.of(), keepAliveInterval, Duration.ofMinutes(1), 3000, false,
+                Optional.empty(), socksKeepAlive, Optional.empty());
+    }
+
+    @Test
+    void socksKeepAliveMustCoverAtLeastTwoHeartbeatIntervals() {
+        assertFalse(Main.isSocksKeepAliveTooShort(configWithSocksKeepAlive(Duration.ofSeconds(10), Optional.empty())));
+        assertFalse(Main.isSocksKeepAliveTooShort(configWithSocksKeepAlive(Duration.ofSeconds(10), Optional.of(Duration.ofMinutes(5)))));
+        assertFalse(Main.isSocksKeepAliveTooShort(configWithSocksKeepAlive(Duration.ofSeconds(10), Optional.of(Duration.ofSeconds(20)))));
+        assertTrue(Main.isSocksKeepAliveTooShort(configWithSocksKeepAlive(Duration.ofSeconds(10), Optional.of(Duration.ofSeconds(19)))));
+        assertTrue(Main.isSocksKeepAliveTooShort(configWithSocksKeepAlive(Duration.ofMinutes(1), Optional.of(Duration.ofSeconds(90)))));
     }
 }

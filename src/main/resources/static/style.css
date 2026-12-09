@@ -89,6 +89,10 @@ main {
     color: var(--bs-danger);
 }
 
+.clusterstatus.clusteridle {
+    color: var(--bs-secondary-color);
+}
+
 .clusterpair {
     display: inline-flex;
     align-items: center;

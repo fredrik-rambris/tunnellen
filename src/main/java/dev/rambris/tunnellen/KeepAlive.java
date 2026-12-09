@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
@@ -21,9 +22,19 @@ public class KeepAlive {
     private boolean running = false;
     private Timer timer;
     private Duration keepAliveInterval;
+    private volatile Optional<Duration> socksIdleTimeout = Optional.empty();
 
     public KeepAlive(Duration keepAliveInterval) {
         this.keepAliveInterval = keepAliveInterval;
+    }
+
+    /**
+     * How long a cluster SOCKS tunnel may relay nothing before it's shut down
+     * (see {@link ClusterSocksTunnel#suspendIfIdle(Duration)}). Absent disables
+     * idle shutdown.
+     */
+    public void setSocksIdleTimeout(Optional<Duration> socksIdleTimeout) {
+        this.socksIdleTimeout = socksIdleTimeout != null ? socksIdleTimeout : Optional.empty();
     }
 
     /**
@@ -102,10 +113,23 @@ public class KeepAlive {
      * start of this check, *before* the restart attempt — used to hold
      * dependent tunnels back this cycle (2.2) rather than restart-storming
      * them alongside a cluster tunnel that isn't up yet.
+     *
+     * <p>Tunnels suspended for idleness are left alone (the next relayed
+     * connection starts them), as are tunnels busy starting or stopping. With
+     * an idle timeout configured, an idle tunnel is suspended instead of
+     * checked.
      */
     private Set<String> checkClusterTunnels() {
         Set<String> downContexts = new HashSet<>();
+        var idleTimeout = socksIdleTimeout;
         clusterTunnels.forEach(ct -> {
+            if (ct.isSuspended() || ct.isBusy()) {
+                log.debug("Cluster SOCKS tunnel {} is {}, not checking", ct.getContext(), ct.isSuspended() ? "suspended" : "busy");
+                return;
+            }
+            if (idleTimeout.isPresent() && ct.suspendIfIdle(idleTimeout.get())) {
+                return;
+            }
             log.debug("Checking cluster SOCKS tunnel {}", ct.getContext());
             if (!ct.isAlive()) {
                 downContexts.add(ct.getContext());

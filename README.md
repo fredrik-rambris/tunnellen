@@ -55,6 +55,8 @@ Top-level keys:
 | `refreshInterval`    | Auto-refresh interval for the `/list` page (`0` disables it)                                   |
 | `groups`             | Named environments (e.g. `prod`, `test`, `dev`) — these become the columns in the tunnel grid  |
 | `socksPodSuffix`     | Identifies you to cluster SOCKS proxy pods; see [SOCKS mode](#socks-mode-shared-cluster-proxy) |
+| `socksKeepAlive`     | ISO-8601 duration, e.g. `PT5M`. SOCKS pods shut themselves down after this long without a heartbeat from tunnellen. Omit to keep them running until tunnellen deletes them |
+| `socksIdleTimeout`   | ISO-8601 duration, e.g. `PT30M`. Tunnellen shuts a cluster's SOCKS pod down after this long with no relayed connections, and starts it again on the next connection. Omit to never shut down for idleness |
 | `portForwards`       | The list of tunnels — see below                                                                |
 
 ### Each tunnel (`portForwards` entry)
@@ -115,6 +117,26 @@ run instead of a stable one.
 **Credentials**: by default, SOCKS5 username/password are generated randomly each run and held only in
 memory. Set `socksUsername`/`socksPassword` on a `mode: socks` entry for a stable, static pair instead
 (e.g. for scripted use).
+
+**Network exposure**: the proxy only listens on `127.0.0.1` and `[::1]` inside its pod. `kubectl port-forward`
+connects from inside the pod, so it works as before, but other pods in the cluster can't reach the proxy.
+
+**Keep-alive (`socksKeepAlive`)**: tunnellen deletes its SOCKS pods when it shuts down normally, but it can't when
+the computer goes to sleep, loses its network, or the process is killed. With `socksKeepAlive` set, each pod also
+runs a small watchdog container. Every `keepAliveInterval`, tunnellen's health check sends a heartbeat through the
+proxy, and when no heartbeat has arrived for `socksKeepAlive` the watchdog stops the pod. Keep `socksKeepAlive` at
+least twice `keepAliveInterval` (tunnellen warns otherwise). A change takes effect when each pod is next created.
+
+**Idle shutdown (`socksIdleTimeout`)**: with this set, tunnellen shuts a cluster's SOCKS pod down once no
+`mode: service` tunnel has relayed a connection through it for that long (open connections keep it in use). The web
+UI then shows the cluster as *idle*. The next connection to any of that cluster's service tunnels starts the pod
+again and waits for it, which typically takes 10–30 seconds, so the first request after an idle period is slow.
+
+```yaml
+keepAliveInterval: PT10S
+socksKeepAlive: PT5M       # pod stops itself 5 minutes after tunnellen goes quiet
+socksIdleTimeout: PT30M    # tunnellen stops the pod after 30 minutes without use
+```
 
 **Cluster tunnels only start at tunnellen startup** — adding a new `mode: socks` entry (via config edit, the
 migration helper, or the web UI) takes effect after a restart, not immediately.

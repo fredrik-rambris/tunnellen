@@ -38,7 +38,9 @@ public class ConfigurationRepository {
                             parseDuration(m.get("refreshInterval"), Duration.ofMinutes(1)),
                             getAsInt(m.getOrDefault("port", 3000)),
                             getAsBoolean(m.get("killProc"), false),
-                            Optional.ofNullable((String) m.get("socksPodSuffix")).filter(s -> !s.isBlank())
+                            Optional.ofNullable((String) m.get("socksPodSuffix")).filter(s -> !s.isBlank()),
+                            Optional.ofNullable(parseDuration(m.get("socksKeepAlive"), null)),
+                            Optional.ofNullable(parseDuration(m.get("socksIdleTimeout"), null))
                             ))
                     .orElse(config);
         } catch(IOException e) {
@@ -76,6 +78,8 @@ public class ConfigurationRepository {
         root.put("refreshInterval", config.refreshInterval().toString());
         root.put("groups", new ArrayList<>(config.groups()));
         config.socksPodSuffix().ifPresent(s -> root.put("socksPodSuffix", s));
+        config.socksKeepAlive().ifPresent(d -> root.put("socksKeepAlive", d.toString()));
+        config.socksIdleTimeout().ifPresent(d -> root.put("socksIdleTimeout", d.toString()));
 
         var settings = DumpSettings.builder()
                 .setDefaultFlowStyle(FlowStyle.BLOCK)

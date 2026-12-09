@@ -13,7 +13,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
+import java.time.Duration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -64,8 +66,10 @@ public class Main {
 
         config = ConfigurationRepository.loadConfig(CONFIG_FILE, DEFAULT_PORT);
         keepAlive = new KeepAlive(config.keepAliveInterval());
+        keepAlive.setSocksIdleTimeout(config.socksIdleTimeout());
+        warnAboutShortSocksKeepAlive(config);
 
-        web = new Web(config, Main::clusterTunnelStatus, Main::clusterConnectionCounts, Main::liveTunnelFor);
+        web = new Web(config, Main::clusterTunnelStatus, Main::clusterConnectionCounts, Main::liveTunnelFor, Main::idleClusterContexts);
         web.start();
 
         startClusterSocksTunnels();
@@ -113,8 +117,39 @@ public class Main {
      */
     private static Map<String, Boolean> clusterTunnelStatus() {
         var status = new HashMap<String, Boolean>();
-        clusterTunnels.forEach((context, tunnel) -> status.put(context, tunnel.isAlive()));
+        clusterTunnels.forEach((context, tunnel) -> status.put(context, !tunnel.isSuspended() && tunnel.isAlive()));
         return status;
+    }
+
+    /** Supplies {@link Web} with the contexts whose cluster tunnel is shut down for idleness. */
+    private static Set<String> idleClusterContexts() {
+        var idle = new HashSet<String>();
+        clusterTunnels.forEach((context, tunnel) -> {
+            if (tunnel.isSuspended()) {
+                idle.add(context);
+            }
+        });
+        return idle;
+    }
+
+    /**
+     * Heartbeats reach the SOCKS pod watchdog only from the keep-alive check,
+     * which runs every {@code keepAliveInterval}. A {@code socksKeepAlive}
+     * shorter than two intervals would let the watchdog stop the pod between
+     * heartbeats.
+     */
+    static boolean isSocksKeepAliveTooShort(Configuration config) {
+        return config.socksKeepAlive()
+                .map(k -> k.compareTo(config.keepAliveInterval().multipliedBy(2)) < 0)
+                .orElse(false);
+    }
+
+    private static void warnAboutShortSocksKeepAlive(Configuration config) {
+        if (isSocksKeepAliveTooShort(config)) {
+            log.warn("socksKeepAlive ({}) is less than twice keepAliveInterval ({}), so SOCKS pods may stop " +
+                    "between heartbeats. Increase socksKeepAlive or decrease keepAliveInterval.",
+                    config.socksKeepAlive().get(), config.keepAliveInterval());
+        }
     }
 
     /**
@@ -274,6 +309,7 @@ public class Main {
             var clusterTunnel = t.getSocksUsername().isPresent() && t.getSocksPassword().isPresent()
                     ? new ClusterSocksTunnel(context, localPort, t.getSocksUsername().get(), t.getSocksPassword().get(), podSuffix)
                     : new ClusterSocksTunnel(context, localPort, ClusterSocksTunnel.generateCredential(), ClusterSocksTunnel.generateCredential(), podSuffix);
+            clusterTunnel.setPodKeepAlive(config.socksKeepAlive());
             log.info("Starting cluster SOCKS tunnel for context {} on local port {}", context, clusterTunnel.getLocalPort());
             clusterTunnel.start();
             keepAlive.addClusterTunnel(clusterTunnel);
@@ -527,7 +563,7 @@ public class Main {
                 log.info("Port changed. Restarting server");
                 config = config.withPort(newConfig.port());
                 web.stop(0);
-                web = new Web(config, Main::clusterTunnelStatus, Main::clusterConnectionCounts, Main::liveTunnelFor);
+                web = new Web(config, Main::clusterTunnelStatus, Main::clusterConnectionCounts, Main::liveTunnelFor, Main::idleClusterContexts);
                 web.start();
             }
 
@@ -537,11 +573,27 @@ public class Main {
                 keepAlive.setKeepAliveInterval(newConfig.keepAliveInterval());
             }
 
+            if (!config.socksKeepAlive().equals(newConfig.socksKeepAlive())) {
+                log.info("SOCKS keep-alive changed to {}. Applies when each SOCKS pod is next created",
+                        newConfig.socksKeepAlive().map(Duration::toString).orElse("none"));
+                config = config.withSocksKeepAlive(newConfig.socksKeepAlive());
+                clusterTunnels.values().forEach(ct -> ct.setPodKeepAlive(newConfig.socksKeepAlive()));
+            }
+
+            if (!config.socksIdleTimeout().equals(newConfig.socksIdleTimeout())) {
+                log.info("SOCKS idle timeout changed to {}",
+                        newConfig.socksIdleTimeout().map(Duration::toString).orElse("none"));
+                config = config.withSocksIdleTimeout(newConfig.socksIdleTimeout());
+                keepAlive.setSocksIdleTimeout(newConfig.socksIdleTimeout());
+            }
+
+            warnAboutShortSocksKeepAlive(config);
+
             if (config.refreshInterval().compareTo(newConfig.refreshInterval()) != 0) {
                 log.info("Refresh interval changed. Restarting server");
                 config = config.withRefreshInterval(newConfig.refreshInterval());
                 web.stop(0);
-                web = new Web(config, Main::clusterTunnelStatus, Main::clusterConnectionCounts, Main::liveTunnelFor);
+                web = new Web(config, Main::clusterTunnelStatus, Main::clusterConnectionCounts, Main::liveTunnelFor, Main::idleClusterContexts);
                 web.start();
             }
         } catch (IOException | InterruptedException ex) {

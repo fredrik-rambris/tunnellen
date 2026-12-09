@@ -168,7 +168,9 @@ class ConfigurationRepositoryTest {
                 Duration.ofSeconds(45),
                 3000,
                 true,
-                Optional.of("fredrik"));
+                Optional.of("fredrik"),
+                Optional.of(Duration.ofMinutes(5)),
+                Optional.of(Duration.ofMinutes(30)));
 
         var tempFile = Files.createTempFile("tunnellen-roundtrip", ".yaml").toFile();
         tempFile.deleteOnExit();
@@ -182,6 +184,8 @@ class ConfigurationRepositoryTest {
             assertEquals(original.refreshInterval(), reloaded.refreshInterval());
             assertEquals(new java.util.HashSet<>(original.groups()), new java.util.HashSet<>(reloaded.groups()));
             assertEquals(original.socksPodSuffix(), reloaded.socksPodSuffix());
+            assertEquals(original.socksKeepAlive(), reloaded.socksKeepAlive());
+            assertEquals(original.socksIdleTimeout(), reloaded.socksIdleTimeout());
             assertEquals(original.portForwards().size(), reloaded.portForwards().size());
 
             assertTunnelMatches(httpTunnel, findByLocalPort(reloaded, 9000));
@@ -191,6 +195,27 @@ class ConfigurationRepositoryTest {
             assertTunnelMatches(serviceTunnel, findByLocalPort(reloaded, 11402));
         } finally {
             Files.deleteIfExists(tempFile.toPath());
+        }
+    }
+
+    @Test
+    void socksTimeoutsAreParsedAsDurationsAndAbsentByDefault() throws Exception {
+        var withTimeouts = Files.createTempFile("tunnellen-socks-timeouts", ".yaml");
+        var without = Files.createTempFile("tunnellen-no-socks-timeouts", ".yaml");
+        try {
+            Files.writeString(withTimeouts, "socksKeepAlive: PT5M\nsocksIdleTimeout: PT1H\n");
+            Files.writeString(without, "port: 3000\n");
+
+            var config = ConfigurationRepository.loadConfig(withTimeouts.toFile(), 3000);
+            assertEquals(Optional.of(Duration.ofMinutes(5)), config.socksKeepAlive());
+            assertEquals(Optional.of(Duration.ofHours(1)), config.socksIdleTimeout());
+
+            var defaults = ConfigurationRepository.loadConfig(without.toFile(), 3000);
+            assertEquals(Optional.empty(), defaults.socksKeepAlive());
+            assertEquals(Optional.empty(), defaults.socksIdleTimeout());
+        } finally {
+            Files.deleteIfExists(withTimeouts);
+            Files.deleteIfExists(without);
         }
     }
 

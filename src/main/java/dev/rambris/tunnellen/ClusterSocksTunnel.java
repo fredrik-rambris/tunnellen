@@ -11,9 +11,12 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
-import java.util.Random;
-import java.util.UUID;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * One shared, per-cluster SOCKS5 proxy tunnel (Phase 1 of BIG-REFACTOR.md).
@@ -91,10 +94,61 @@ import java.util.concurrent.TimeUnit;
  * (e.g. sourced from {@code forwards.yaml} in a later step). Credentials are
  * held only in memory and are logged at DEBUG level at most, never at INFO,
  * to avoid leaking them into normal log output.
+ *
+ * <h3>Network exposure</h3>
+ * The proxy listens only on {@code 127.0.0.1} and {@code [::1]} inside the
+ * pod (two proxy containers, one per address family, since the image binds a
+ * single address). {@code kubectl port-forward} connects from inside the
+ * pod's network namespace, so it still works, while other pods in the
+ * cluster can't reach the proxy at all.
+ *
+ * <h3>Keep-alive watchdog ({@code socksKeepAlive})</h3>
+ * When a keep-alive is configured, the pod also runs a small busybox
+ * watchdog sharing the pod's process namespace. It listens for heartbeats on
+ * {@code 127.0.0.1:}{@value #HEARTBEAT_PORT}, and once no heartbeat has
+ * arrived for the keep-alive duration it stops every container in the pod.
+ * {@link #isAlive()} sends the heartbeat by asking the proxy itself to
+ * {@code CONNECT} to that port, so no extra port-forward is needed. This
+ * covers the cases tunnellen can't clean up after itself: the laptop goes to
+ * sleep, loses its network, or the process is killed.
+ *
+ * <h3>Idle shutdown ({@code socksIdleTimeout})</h3>
+ * {@link SocksServiceTunnel} reports every relayed connection via {@link
+ * #connectionOpened()}/{@link #connectionClosed()}. {@link KeepAlive} calls
+ * {@link #suspendIfIdle(Duration)}, which stops the tunnel (deleting the pod)
+ * once nothing has been relayed for the idle timeout, and the next relayed
+ * connection brings it back via {@link #ensureStarted()}.
  */
 public class ClusterSocksTunnel {
     private static final String NAMESPACE = "default";
     private static final String IMAGE = "serjs/go-socks5-proxy";
+    private static final String WATCHDOG_IMAGE = "busybox:1.37";
+    static final int HEARTBEAT_PORT = 1081;
+    private static final Duration WAKE_TIMEOUT = Duration.ofSeconds(15);
+
+    /**
+     * Watchdog run by busybox {@code sh} in the pod. Each accepted connection
+     * on the heartbeat port refreshes {@code /tmp/hb}; once it's older than
+     * {@code KEEPALIVE_SECONDS}, {@code kill -TERM -1} signals every process
+     * in the shared PID namespace except PID 1 (the pod's pause container)
+     * and the watchdog itself, so all proxy containers exit and, with
+     * {@code restartPolicy: Never}, stay down.
+     */
+    private static final String WATCHDOG_SCRIPT = """
+            T=$KEEPALIVE_SECONDS
+            date +%%s > /tmp/hb
+            ( while true; do nc -l -s 127.0.0.1 -p %d </dev/null >/dev/null 2>&1; date +%%s > /tmp/hb; done ) &
+            echo "watchdog: stopping pod after ${T}s without a heartbeat"
+            while true; do
+              sleep 5
+              idle=$(( $(date +%%s) - $(cat /tmp/hb) ))
+              if [ "$idle" -gt "$T" ]; then
+                echo "watchdog: no heartbeat for ${idle}s, stopping all containers"
+                kill -TERM -1
+                exit 0
+              fi
+            done
+            """.formatted(HEARTBEAT_PORT);
     private static final String CREDENTIAL_CHARS =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -106,7 +160,14 @@ public class ClusterSocksTunnel {
     private final String username;
     private final String password;
 
-    private Process portForwardProcess = null;
+    private volatile Optional<Duration> podKeepAlive = Optional.empty();
+
+    private final ReentrantLock lifecycle = new ReentrantLock();
+    private final AtomicInteger activeConnections = new AtomicInteger();
+    private volatile Instant lastActivity = Instant.now();
+    private volatile boolean suspended = false;
+
+    private volatile Process portForwardProcess = null;
     private AsyncInputStreamReader outputReader;
 
     /**
@@ -205,40 +266,185 @@ public class ClusterSocksTunnel {
         return slug.isEmpty() ? "user" : slug;
     }
 
-    private String manifestYaml() {
-        return """
+    /**
+     * Sets the keep-alive used by the in-pod watchdog. Takes effect the next
+     * time the pod is (re)created; absent means no watchdog.
+     */
+    public void setPodKeepAlive(Optional<Duration> podKeepAlive) {
+        this.podKeepAlive = podKeepAlive != null ? podKeepAlive : Optional.empty();
+    }
+
+    public Optional<Duration> getPodKeepAlive() {
+        return podKeepAlive;
+    }
+
+    String manifestYaml() {
+        var keepAlive = podKeepAlive;
+        var yaml = new StringBuilder("""
                 apiVersion: v1
                 kind: Pod
                 metadata:
                   name: %s
                   namespace: %s
+                  labels:
+                    app.kubernetes.io/name: tunnellen-socks
                 spec:
                   restartPolicy: Never
-                  containers:
-                  - name: socks
-                    image: %s
+                """.formatted(podName, NAMESPACE));
+        if (keepAlive.isPresent()) {
+            yaml.append("  shareProcessNamespace: true\n");
+        }
+        yaml.append("  containers:\n");
+        yaml.append(proxyContainerYaml("socks", "127.0.0.1", true));
+        yaml.append(proxyContainerYaml("socks6", "[::1]", false));
+        keepAlive.ifPresent(d -> {
+            var seconds = Math.max(1, (d.toMillis() + 999) / 1000);
+            yaml.append("""
+                      - name: watchdog
+                        image: %s
+                        env:
+                        - name: KEEPALIVE_SECONDS
+                          value: "%d"
+                        command: ["sh", "-c"]
+                        args:
+                        - |
+                    """.formatted(WATCHDOG_IMAGE, seconds));
+            WATCHDOG_SCRIPT.lines().forEach(line -> yaml.append("        ").append(line).append('\n'));
+        });
+        return yaml.toString();
+    }
+
+    /**
+     * @param declarePort whether to list port 1080 under {@code ports}. Only
+     *                    one container declares it, since Kubernetes warns
+     *                    about the same port declared twice in a pod (the
+     *                    declaration is informational; port-forward doesn't
+     *                    need it).
+     */
+    private String proxyContainerYaml(String name, String listenIp, boolean declarePort) {
+        var ports = declarePort ? """
                     ports:
                     - containerPort: 1080
-                    env:
+                """ : "";
+        return """
+                  - name: %s
+                    image: %s
+                %s    env:
                     - name: PROXY_USER
                       value: "%s"
                     - name: PROXY_PASSWORD
                       value: "%s"
-                """.formatted(podName, NAMESPACE, IMAGE, username, password);
+                    - name: PROXY_LISTEN_IP
+                      value: "%s"
+                """.formatted(name, IMAGE, ports, username, password, listenIp);
     }
 
     public void start() {
-        log.debug("Generated credentials: username={} password=<redacted>", username);
-        deleteStalePod();
-        if (!applyPod()) {
-            log.warn("Failed to create cluster SOCKS pod, aborting start");
-            return;
+        lifecycle.lock();
+        try {
+            suspended = false;
+            lastActivity = Instant.now();
+            log.debug("Generated credentials: username={} password=<redacted>", username);
+            deleteStalePod();
+            if (!applyPod()) {
+                log.warn("Failed to create cluster SOCKS pod, aborting start");
+                return;
+            }
+            if (!waitForReady()) {
+                log.warn("Cluster SOCKS pod did not become Ready in time");
+                return;
+            }
+            startPortForward();
+        } finally {
+            lifecycle.unlock();
         }
-        if (!waitForReady()) {
-            log.warn("Cluster SOCKS pod did not become Ready in time");
-            return;
+    }
+
+    /** Records that a relayed connection is using this tunnel. Call before {@link #ensureStarted()}. */
+    public void connectionOpened() {
+        activeConnections.incrementAndGet();
+        lastActivity = Instant.now();
+    }
+
+    /** Records that a relayed connection previously reported via {@link #connectionOpened()} ended. */
+    public void connectionClosed() {
+        activeConnections.decrementAndGet();
+        lastActivity = Instant.now();
+    }
+
+    /** Whether no connection is open and none has been opened or closed since {@code now - idleTimeout}. */
+    boolean isIdle(Duration idleTimeout, Instant now) {
+        return activeConnections.get() <= 0 && !lastActivity.plus(idleTimeout).isAfter(now);
+    }
+
+    /**
+     * Stops this tunnel (port-forward and pod) if it has been idle for at
+     * least {@code idleTimeout}, marking it suspended so {@link KeepAlive}
+     * doesn't restart it. Never blocks: if the tunnel is busy starting or
+     * stopping, nothing happens this time.
+     *
+     * @return whether the tunnel was suspended by this call
+     */
+    public boolean suspendIfIdle(Duration idleTimeout) {
+        if (suspended || !lifecycle.tryLock()) {
+            return false;
         }
-        startPortForward();
+        try {
+            if (suspended || !isIdle(idleTimeout, Instant.now())) {
+                return false;
+            }
+            log.info("No connections through cluster SOCKS tunnel {} for {}, shutting it down until needed", context, idleTimeout);
+            stop();
+            suspended = true;
+            return true;
+        } finally {
+            lifecycle.unlock();
+        }
+    }
+
+    /** Whether this tunnel has been shut down for idleness and is waiting for the next connection. */
+    public boolean isSuspended() {
+        return suspended;
+    }
+
+    /** Whether a start or stop is in progress (e.g. a wake-up triggered by a connection). */
+    public boolean isBusy() {
+        return lifecycle.isLocked();
+    }
+
+    /**
+     * Makes sure the tunnel is running, starting it again if it was suspended
+     * for idleness, and waits briefly for the port-forward to accept SOCKS
+     * connections. Concurrent callers wait for the same start.
+     *
+     * @return whether the tunnel is up
+     */
+    public boolean ensureStarted() {
+        if (!suspended) {
+            return true;
+        }
+        lifecycle.lock();
+        try {
+            if (suspended) {
+                log.info("Connection needs cluster SOCKS tunnel {}, starting it", context);
+                start();
+                var deadline = Instant.now().plus(WAKE_TIMEOUT);
+                while (Instant.now().isBefore(deadline)) {
+                    if (isAlive()) {
+                        return true;
+                    }
+                    Thread.sleep(250);
+                }
+                log.warn("Cluster SOCKS tunnel {} did not come up after waking", context);
+                return false;
+            }
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } finally {
+            lifecycle.unlock();
+        }
     }
 
     /**
@@ -389,6 +595,10 @@ public class ClusterSocksTunnel {
                 return false;
             }
 
+            if (podKeepAlive.isPresent()) {
+                sendHeartbeat(out, in);
+            }
+
             log.debug("Cluster SOCKS tunnel is alive");
             return true;
         } catch (IOException e) {
@@ -397,7 +607,37 @@ public class ClusterSocksTunnel {
         }
     }
 
+    /**
+     * Sends the watchdog heartbeat over an already authenticated SOCKS
+     * connection: a {@code CONNECT} to {@code 127.0.0.1:}{@value
+     * #HEARTBEAT_PORT}, which the proxy dials inside the pod. A failure is
+     * only logged, since the watchdog briefly stops listening between
+     * heartbeats and a single miss is harmless; if heartbeats keep failing the
+     * pod stops and the next health check restarts it.
+     */
+    private void sendHeartbeat(java.io.OutputStream out, DataInputStream in) throws IOException {
+        out.write(new byte[]{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1,
+                (byte) (HEARTBEAT_PORT >> 8), (byte) HEARTBEAT_PORT});
+        out.flush();
+        var reply = new byte[4];
+        in.readFully(reply);
+        if (reply[1] != 0x00) {
+            log.warn("Heartbeat to cluster SOCKS watchdog failed (SOCKS status {})", reply[1]);
+            return;
+        }
+        log.debug("Heartbeat sent to cluster SOCKS watchdog");
+    }
+
     public void stop() {
+        lifecycle.lock();
+        try {
+            stopLocked();
+        } finally {
+            lifecycle.unlock();
+        }
+    }
+
+    private void stopLocked() {
         if (portForwardProcess != null && portForwardProcess.isAlive()) {
             log.info("Stopping cluster SOCKS port-forward");
             portForwardProcess.destroy();

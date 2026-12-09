@@ -12,7 +12,7 @@
   <div class="clusterstrip">
     {% for b in clusterBadges %}
       <span class="clusterpair">
-        <span class="badge clusterstatus {% if b.alive %}clusterup text-bg-success{% else %}clusterdown text-bg-danger{% endif %}" title="Cluster tunnel {{ b.context }}: {% if b.alive %}up{% else %}down{% endif %}">&#9679; {{ b.context }}</span><span class="badge text-bg-secondary conncount" title="Active connections relayed through {{ b.context }}">{{ b.connections }}</span>
+        <span class="badge clusterstatus {% if b.idle %}clusteridle text-bg-secondary{% elseif b.alive %}clusterup text-bg-success{% else %}clusterdown text-bg-danger{% endif %}" title="Cluster tunnel {{ b.context }}: {% if b.idle %}idle, starts on next connection{% elseif b.alive %}up{% else %}down{% endif %}">&#9679; {{ b.context }}</span><span class="badge text-bg-secondary conncount" title="Active connections relayed through {{ b.context }}">{{ b.connections }}</span>
       </span>
     {% endfor %}
   </div>
